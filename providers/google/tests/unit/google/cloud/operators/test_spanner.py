@@ -390,7 +390,7 @@ class TestCloudSpanner:
             (
                 "INSERT INTO public.orders (id, amount) SELECT id, amount FROM public.staging",
                 ["db1.public.staging", "db1.public.orders"],
-                [],
+                ["db1.public.orders"],
                 {},
             ),
             ("DELETE FROM public.logs WHERE id=1", [], ["db1.public.logs"], {}),
@@ -403,13 +403,13 @@ class TestCloudSpanner:
             (
                 "UPDATE public.customers SET name='x' WHERE id IN (SELECT id FROM public.staging)",
                 ["db1.public.customers", "db1.public.staging"],
-                [],
+                ["db1.public.customers"],
                 {},
             ),
             (
                 ["INSERT INTO public.t1 SELECT * FROM public.t2;", "DELETE FROM public.t3 WHERE id=1;"],
                 ["db1.public.t1", "db1.public.t2", "db1.public.t3"],
-                [],
+                ["db1.public.t1", "db1.public.t3"],
                 {},
             ),
             ("SELECT id, amount FROM myschema.orders", ["db1.myschema.orders"], [], {}),
@@ -463,7 +463,7 @@ class TestCloudSpanner:
         )
 
         combined_rows = []
-        for ds in expected_inputs + expected_outputs:
+        for ds in dict.fromkeys(expected_inputs + expected_outputs):
             tbl = ds.split(".", 1)[1]
             combined_rows.extend(SCHEMA_ROWS.get(tbl, []))
 

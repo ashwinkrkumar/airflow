@@ -413,6 +413,60 @@ class TestSQLParser:
         )
         assert metadata.job_facets["sql"].query.replace(" ", "") == formatted_sql.replace(" ", "")
 
+    @pytest.mark.parametrize(
+        ("information_schema_rows", "expected_inputs", "expected_outputs"),
+        [
+            pytest.param(
+                [[("landing", "orders", "id", 1, "int4")], []],
+                [
+                    Dataset(
+                        namespace="postgres://host:5432",
+                        name="shop.landing.orders",
+                        facets={
+                            "schema": schema_dataset.SchemaDatasetFacet(
+                                fields=[schema_dataset.SchemaDatasetFacetFields(name="id", type="int4")]
+                            )
+                        },
+                    )
+                ],
+                [Dataset(namespace="postgres://host:5432", name="shop.Sales.Orders")],
+                id="output-not-found",
+            ),
+            pytest.param(
+                [[], [("Sales", "Orders", "id", 1, "int4")]],
+                [Dataset(namespace="postgres://host:5432", name="shop.landing.orders")],
+                [
+                    Dataset(
+                        namespace="postgres://host:5432",
+                        name="shop.Sales.Orders",
+                        facets={
+                            "schema": schema_dataset.SchemaDatasetFacet(
+                                fields=[schema_dataset.SchemaDatasetFacetFields(name="id", type="int4")]
+                            )
+                        },
+                    )
+                ],
+                id="input-not-found",
+            ),
+        ],
+    )
+    def test_generate_openlineage_metadata_from_sql_keeps_side_missing_from_information_schema(
+        self, information_schema_rows, expected_inputs, expected_outputs
+    ):
+        parser = SQLParser(dialect="postgres", default_schema="public")
+        db_info = DatabaseInfo(scheme="postgres", authority="host:5432", database="shop")
+        hook = MagicMock(spec=DbApiHook)
+        hook.get_conn.return_value.cursor.return_value.fetchall.side_effect = information_schema_rows
+
+        metadata = parser.generate_openlineage_metadata_from_sql(
+            sql='INSERT INTO "Sales"."Orders" SELECT * FROM landing.orders',
+            hook=hook,
+            database_info=db_info,
+        )
+
+        assert metadata.inputs == expected_inputs
+        assert metadata.outputs == expected_outputs
+
 
 class TestGetOpenlineageFacetsWithSql:
     def test_returns_none_when_hook_has_no_database_info_method(self):

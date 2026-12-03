@@ -358,15 +358,18 @@ class SQLParser(LoggingMixin):
                 )
                 self.log.debug("OpenLineage failure details:", exc_info=True)
 
-        # If call to db failed or was not performed, use datasets from sql parsing alone
-        if not inputs and not outputs:
-            inputs, outputs = self.get_metadata_from_parser(
+        # A side the db returned nothing for (the call failed, was not performed, or found none of its
+        # tables) uses datasets from sql parsing alone, so it is not lost when only the other is found.
+        if not inputs or not outputs:
+            parsed_inputs, parsed_outputs = self.get_metadata_from_parser(
                 inputs=parse_result.in_tables,
                 outputs=parse_result.out_tables,
                 namespace=namespace,
                 database=database,
                 database_info=database_info,
             )
+            inputs = inputs or parsed_inputs
+            outputs = outputs or parsed_outputs
 
         self.attach_column_lineage(outputs, database or database_info.database, parse_result)
 
