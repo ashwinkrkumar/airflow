@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import os
 from functools import cache
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.staticfiles import StaticFiles
@@ -32,6 +32,7 @@ from jwt.exceptions import (
     InvalidIssuedAtError,
     InvalidSignatureError,
 )
+from starlette.datastructures import Headers
 
 from airflow._shared.module_loading import import_string
 from airflow.api_fastapi.auth.tokens import JWTValidator, get_signing_key
@@ -39,7 +40,40 @@ from airflow.api_fastapi.common.telemetry import NATIVE_TELEMETRY_DISABLED
 from airflow.configuration import conf
 from airflow.utils.docs import get_docs_url
 
+if TYPE_CHECKING:
+    from starlette.types import Message, Send
+
 logger = logging.getLogger(__name__)
+
+
+def _limit_body_to_content_length(send: Send) -> Send:
+    """
+    Wrap ``send`` so that a response body ends at its declared ``Content-Length``.
+
+    ``StaticFiles`` declares the size the file had when the request started, then sends the file
+    up to its end. A running task can append to its log in between, and the server aborts a
+    response whose body is longer than declared.
+    """
+    remaining: int | None = None
+    complete = False
+
+    async def send_limited(message: Message) -> None:
+        nonlocal remaining, complete
+        if message["type"] == "http.response.start":
+            content_length = Headers(raw=message["headers"]).get("content-length")
+            remaining = None if content_length is None else int(content_length)
+        elif message["type"] == "http.response.body" and remaining is not None:
+            if complete:
+                return
+            body = message.get("body", b"")
+            if len(body) >= remaining:
+                message = {**message, "body": body[:remaining], "more_body": False}
+                complete = True
+            else:
+                remaining -= len(body)
+        await send(message)
+
+    return send_limited
 
 
 class JWTAuthStaticFiles(StaticFiles):
@@ -53,7 +87,7 @@ class JWTAuthStaticFiles(StaticFiles):
     async def __call__(self, scope, receive, send) -> None:
         request = Request(scope, receive)
         await self.validate_jwt_token(request)
-        await super().__call__(scope, receive, send)
+        await super().__call__(scope, receive, _limit_body_to_content_length(send))
 
     async def validate_jwt_token(self, request: Request):
         # we get the signer from the app state instead of creating a new instance for each request

@@ -16,18 +16,22 @@
 # under the License.
 from __future__ import annotations
 
+import uuid
 from datetime import timedelta
 from pathlib import Path
+from unittest import mock
 
 import jwt
 import pytest
 import time_machine
+from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
 
 from airflow._shared.timezones import timezone
 from airflow.api_fastapi.auth.tokens import JWTGenerator
 from airflow.config_templates.airflow_local_settings import DEFAULT_LOGGING_CONFIG
 from airflow.utils.serve_logs import create_app
+from airflow.utils.serve_logs.log_server import JWTAuthStaticFiles, _limit_body_to_content_length
 
 from tests_common.test_utils.config import conf_vars
 
@@ -78,7 +82,11 @@ def sample_log(request, tmp_path):
         raise ValueError(f"Unknown client fixture: {client}")
     base_log_dir.mkdir(exist_ok=True, parents=True)
     f = base_log_dir.joinpath("sample.log")
-    f.write_text(LOG_DATA)
+    # Parallel test workers share the default log folder. Replace the file in one step, so that
+    # a request from another worker never finds it empty.
+    new_f = base_log_dir.joinpath(f"sample.log.{uuid.uuid4().hex}")
+    new_f.write_text(LOG_DATA)
+    new_f.replace(f)
     return f
 
 
@@ -252,3 +260,78 @@ class TestServeLogs:
             ).status_code
             == 403
         )
+
+
+@mock.patch.object(JWTAuthStaticFiles, "lookup_path", autospec=True)
+def test_should_serve_declared_length_when_file_grows(
+    mock_lookup_path, client_without_config: TestClient, jwt_generator, tmp_path
+):
+    growing_log = tmp_path / "growing.log"
+    growing_log.write_text(LOG_DATA)
+
+    def lookup_path_then_append(static_files, path):
+        # The size found here becomes Content-Length. A running task appends after that.
+        found = StaticFiles.lookup_path(static_files, path)
+        with growing_log.open("a") as log_file:
+            log_file.write("a later line\n")
+        return found
+
+    mock_lookup_path.side_effect = lookup_path_then_append
+
+    response = client_without_config.get(
+        "/log/growing.log",
+        headers={
+            "Authorization": jwt_generator.generate({"filename": "growing.log"}),
+        },
+    )
+
+    mock_lookup_path.assert_called_once()
+    assert response.status_code == 200
+    assert response.headers["content-length"] == str(len(LOG_DATA))
+    assert response.text == LOG_DATA
+
+
+@pytest.mark.parametrize(
+    ("headers", "bodies", "expected_bodies"),
+    [
+        pytest.param(
+            [(b"content-length", b"5")],
+            [(b"abcd", True), (b"e, l", True), (b"ater", True), (b"!", False)],
+            [(b"abcd", True), (b"e", False)],
+            id="grows-by-more-than-a-chunk",
+        ),
+        pytest.param(
+            [(b"content-length", b"4")],
+            [(b"abcd", True), (b"", False)],
+            [(b"abcd", False)],
+            id="ends-on-a-chunk-boundary",
+        ),
+        pytest.param(
+            [],
+            [(b"abcd", True), (b"e", False)],
+            [(b"abcd", True), (b"e", False)],
+            id="no-content-length",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_limit_body_to_content_length(headers, bodies, expected_bodies):
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    send_limited = _limit_body_to_content_length(send)
+    start = {"type": "http.response.start", "status": 200, "headers": headers}
+
+    await send_limited(start)
+    for body, more_body in bodies:
+        await send_limited({"type": "http.response.body", "body": body, "more_body": more_body})
+
+    assert sent == [
+        start,
+        *(
+            {"type": "http.response.body", "body": body, "more_body": more_body}
+            for body, more_body in expected_bodies
+        ),
+    ]
