@@ -1236,6 +1236,11 @@ def _run_upgradedb(
     session_cm: contextlib.AbstractContextManager[Session] = (
         _mysql_lock_session_for_migration(session) if is_mysql else contextlib.nullcontext(session)
     )
+    if not is_mysql:
+        # End the read-only transaction of the checks in upgradedb(). While this process waits for
+        # the lock, it would block DDL of the migration that holds the lock on the tables it read,
+        # and neither process could go on.
+        session.rollback()
 
     with (
         session_cm as work_session,
@@ -1642,20 +1647,31 @@ def _create_global_lock_postgresql(
         conn = bind
         owns_connection = False
 
+    # Postgres reads a bare number as milliseconds, so the seconds need their unit.
+    timeout = f"{lock_timeout}s"
     try:
         if _USE_PSYCOPG3:
             conn.execute(
                 text("SELECT set_config('lock_timeout', :timeout, false)"),
-                {"timeout": str(lock_timeout)},
+                {"timeout": timeout},
             )
         else:
-            conn.execute(text("SET LOCK_TIMEOUT to :timeout"), {"timeout": lock_timeout})
+            conn.execute(text("SET LOCK_TIMEOUT to :timeout"), {"timeout": timeout})
         # The last statement run on this connection before the yield must have no bound parameter:
         # under psycopg3 a parameterized statement keeps its snapshot while the connection sits idle
         # in transaction, and CREATE INDEX CONCURRENTLY run by a migration in this process would
         # wait on it forever.
         conn.execute(text(f"SELECT pg_advisory_lock({int(lock.value)})"))
+    except BaseException:
+        # The failed statement aborted the transaction, so the cleanup below would fail on it and
+        # hide the reason the lock was not taken. The connection is dropped instead of going back to
+        # the pool, in case the server granted the lock just before an interrupt.
+        if owns_connection:
+            conn.invalidate()
+            conn.close()
+        raise
 
+    try:
         yield
     finally:
         if _USE_PSYCOPG3:
@@ -1689,6 +1705,8 @@ def create_global_lock(
     - DDL operations cause implicit commits that would break transaction wrappers
 
     For PostgreSQL, uses a session-level advisory lock, held while the connection stays in a transaction.
+
+    :param lock_timeout: Seconds to wait for the lock.
     """
     dialect_name = get_dialect_name(session)
 

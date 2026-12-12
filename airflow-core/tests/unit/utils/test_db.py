@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from contextlib import nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from io import StringIO
 
 import pytest
@@ -31,7 +31,8 @@ from alembic.migration import MigrationContext
 from alembic.runtime.environment import EnvironmentContext
 from alembic.script import ScriptDirectory
 from sqlalchemy import Column, Integer, MetaData, String, Table, delete, select, text
-from sqlalchemy.orm import declarative_base
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session, declarative_base
 
 from airflow import settings
 from airflow.models import Base as airflow_base
@@ -344,6 +345,25 @@ class TestDb:
                 f"upgrade should be called with revision='heads', got calls: {mock_upgrade.call_args_list}"
             )
 
+    # MySQL takes the lock on a session of its own, which has no transaction to end.
+    @pytest.mark.backend("postgres", "sqlite")
+    @pytest.mark.usefixtures("initialized_db")
+    def test_upgradedb_ends_its_transaction_before_waiting_for_the_lock(self, mocker):
+        """A transaction left open during the wait blocks DDL of the migration that holds the lock."""
+        mocker.patch("alembic.command.upgrade", autospec=True)
+        in_transaction = []
+
+        @contextmanager
+        def record_session_state(session, lock):
+            in_transaction.append(session.in_transaction())
+            yield
+
+        mocker.patch("airflow.utils.db.create_global_lock", record_session_state)
+
+        upgradedb()
+
+        assert in_transaction == [False]
+
     @pytest.mark.parametrize(
         ("from_revision", "to_revision"),
         [("be2bfac3da23", "e959f08ac86c"), ("ccde3e26fe78", "2e42bb497a22")],
@@ -519,6 +539,28 @@ def test_postgres_migration_lock_does_not_block_create_index_concurrently():
         finally:
             ddl.execute(text("RESET statement_timeout"))
             ddl.execute(text(f"DROP TABLE IF EXISTS {table}"))
+
+
+@pytest.mark.backend("postgres")
+def test_postgres_migration_lock_timeout_is_in_seconds():
+    """Postgres reads a bare lock_timeout number as milliseconds, so the seconds need their unit."""
+    # The session is bound to a connection so that the lock is taken on it and its setting can be read.
+    with settings.get_engine().connect() as conn, Session(bind=conn) as session:
+        with create_global_lock(session=session, lock=DBLocks.MIGRATIONS):
+            assert conn.execute(text("SHOW lock_timeout")).scalar() == "30min"
+
+
+@pytest.mark.backend("postgres")
+def test_postgres_migration_lock_timeout_is_the_error_raised():
+    """A lock that cannot be taken must fail with the lock timeout, not with a failed cleanup."""
+    with settings.get_engine().connect() as holder:
+        holder.execute(text(f"SELECT pg_advisory_lock({DBLocks.MIGRATIONS.value})"))
+        try:
+            with create_session() as session, pytest.raises(OperationalError, match="lock timeout"):
+                with create_global_lock(session=session, lock=DBLocks.MIGRATIONS, lock_timeout=1):
+                    pass
+        finally:
+            holder.execute(text(f"SELECT pg_advisory_unlock({DBLocks.MIGRATIONS.value})"))
 
 
 class TestAutocommitEngineForMySQL:
