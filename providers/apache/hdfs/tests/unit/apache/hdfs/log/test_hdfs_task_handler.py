@@ -273,8 +273,7 @@ class TestHdfsTaskHandler:
         assert messages == ["No logs found on hdfs for ti=dummy_ti"]
         assert logs == []
 
-    @mock.patch("shutil.rmtree")
-    def test_upload_absolute_path(self, mock_rmtree, ti):
+    def test_upload_absolute_path(self, ti):
         base_path = Path(self.local_log_location)
         base_path.mkdir(parents=True, exist_ok=True)
         test_file = base_path / "test.log"
@@ -287,10 +286,10 @@ class TestHdfsTaskHandler:
         self.hdfs_task_handler.io.hook.load_file = mock.MagicMock()
         self.hdfs_task_handler.io.upload(absolute_path, ti)
         self.hdfs_task_handler.io.hook.load_file.assert_called_once_with(test_file, expected_remote_loc)
-        mock_rmtree.assert_called_once_with(os.path.dirname(str(test_file)))
+        assert not test_file.exists()
+        assert base_path.is_dir()
 
-    @mock.patch("shutil.rmtree")
-    def test_upload_relative_path(self, mock_rmtree, ti):
+    def test_upload_relative_path(self, ti):
         base_path = Path(self.local_log_location)
         base_path.mkdir(parents=True, exist_ok=True)
         test_file = base_path / "relative.log"
@@ -301,7 +300,30 @@ class TestHdfsTaskHandler:
         self.hdfs_task_handler.io.hook.load_file = mock.MagicMock()
         self.hdfs_task_handler.io.upload(relative_path, ti)
         self.hdfs_task_handler.io.hook.load_file.assert_called_once_with(test_file, expected_remote_loc)
-        mock_rmtree.assert_called_once_with(os.path.dirname(str(test_file)))
+        assert not test_file.exists()
+        assert base_path.is_dir()
+
+    def test_upload_removes_only_the_uploaded_file(self, ti, tmp_path, hdfs_hook):
+        task_folder = tmp_path / "task_id=task"
+        task_folder.mkdir()
+        first_try = task_folder / "attempt=1.log"
+        first_try.write_text("first try")
+        second_try = task_folder / "attempt=2.log"
+        second_try.write_text("second try")
+        remote_log_io = HdfsRemoteLogIO(
+            remote_base=self.hdfs_task_handler.io.remote_base,
+            base_log_folder=tmp_path,
+            delete_local_copy=True,
+        )
+
+        remote_log_io.upload(first_try, ti)
+
+        assert not first_try.exists()
+        assert second_try.read_text() == "second try"
+
+        remote_log_io.upload(second_try, ti)
+
+        assert not task_folder.exists()
 
     def test_close_uploads_once(self, ti):
         self.hdfs_task_handler.set_context(ti)

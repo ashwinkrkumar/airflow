@@ -170,10 +170,8 @@ class TestGCSRemoteLogIO:
     )
     @mock.patch("google.cloud.storage.Client")
     @mock.patch("google.cloud.storage.Blob")
-    @mock.patch("shutil.rmtree")
     def test_upload(
         self,
-        mock_rmtree,
         mock_blob,
         mock_client,
         mock_creds,
@@ -208,24 +206,41 @@ class TestGCSRemoteLogIO:
             if file_exists:
                 mock_write_method.assert_called_once()
                 if delete_local_copy and mock_write_method_result:
-                    mock_rmtree.assert_called_once_with(tmp_path.as_posix())
-                    # shutil.rmtree is mocked here, so it never actually removes the file from
-                    # disk; the assertion above already confirms the delete path was taken. We
-                    # don't assert on-disk deletion in this branch since it would be asserting
-                    # against a mock's real side effects, which don't exist.
+                    assert not (tmp_path / "existing.log").exists()
                 elif mock_write_method_result:
                     # Upload succeeded but delete_local_copy is False: the local file must be
                     # truncated so a later lifecycle (e.g. the next poke of a reschedule-mode
                     # sensor landing on the same worker) doesn't re-upload already-stored content.
-                    mock_rmtree.assert_not_called()
                     assert (tmp_path / "existing.log").read_text() == ""
                 else:
                     # Upload failed: keep the local content untouched so a retry can still send it.
-                    mock_rmtree.assert_not_called()
                     assert (tmp_path / "existing.log").read_text() == "log content"
             else:
                 mock_write_method.assert_not_called()
-                mock_rmtree.assert_not_called()
+            assert tmp_path.is_dir()
+
+    @mock.patch.object(GCSRemoteLogIO, "write", autospec=True, return_value=True)
+    def test_upload_removes_only_the_uploaded_file(self, mock_write, mock_creds, tmp_path: Path):
+        task_folder = tmp_path / "task_id=task"
+        task_folder.mkdir()
+        first_try = task_folder / "attempt=1.log"
+        first_try.write_text("first try")
+        second_try = task_folder / "attempt=2.log"
+        second_try.write_text("second try")
+        gcs_remote_log_io = GCSRemoteLogIO(
+            remote_base=self.gcs_log_folder,
+            base_log_folder=tmp_path.as_posix(),
+            delete_local_copy=True,
+        )
+
+        gcs_remote_log_io.upload(first_try, self.ti)
+
+        assert not first_try.exists()
+        assert second_try.read_text() == "second try"
+
+        gcs_remote_log_io.upload(second_try, self.ti)
+
+        assert not task_folder.exists()
 
     def test_upload_repeated_cycles_no_duplication(self, mock_creds, tmp_path: Path):
         """Simulate reschedule-mode sensor: each cycle appends to the local log, then uploads.

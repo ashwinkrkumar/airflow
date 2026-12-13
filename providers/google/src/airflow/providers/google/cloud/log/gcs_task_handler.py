@@ -20,8 +20,8 @@ from __future__ import annotations
 import inspect
 import logging
 import os
-import shutil
 from collections.abc import Collection
+from contextlib import suppress
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -121,7 +121,11 @@ class GCSRemoteLogIO(LoggingMixin):  # noqa: D101
             log = local_loc.read_text()
             has_uploaded = self.write(log, remote_loc)
             if has_uploaded and self.delete_local_copy:
-                shutil.rmtree(os.path.dirname(local_loc))
+                local_loc.unlink(missing_ok=True)
+                # The folder is shared by all tries of the task, so it is removed only once it is empty.
+                if local_loc.parent != self.base_log_folder:
+                    with suppress(OSError):
+                        local_loc.parent.rmdir()
             elif has_uploaded:
                 local_loc.write_text("")
 
