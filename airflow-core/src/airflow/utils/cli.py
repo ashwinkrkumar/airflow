@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import functools
+import io
 import logging
 import os
 import re
@@ -738,16 +739,25 @@ def sigquit_handler(sig, frame):
 
     e.g. kill -s QUIT <PID> or CTRL+
     """
-    print(f"Dumping stack traces for all threads in PID {os.getpid()}")
     id_to_name = {th.ident: th.name for th in threading.enumerate()}
-    code = []
+    code = [f"Dumping stack traces for all threads in PID {os.getpid()}"]
     for thread_id, stack in sys._current_frames().items():
         code.append(f"\n# Thread: {id_to_name.get(thread_id, '')}({thread_id})")
         for filename, line_number, name, line in traceback.extract_stack(stack):
             code.append(f'File: "{filename}", line {line_number}, in {name}')
             if line:
                 code.append(f"  {line.strip()}")
-    print("\n".join(code))
+    dump = "\n".join(code) + "\n"
+    try:
+        stdout_fd = sys.stdout.fileno()
+    except (AttributeError, io.UnsupportedOperation):
+        # stdout was replaced by an object that has no file descriptor.
+        print(dump, end="")
+        return
+    # Not print(): the handler runs inside whatever the main thread was doing. When that is a write to
+    # stdout, a second write to the same buffered stream raises RuntimeError and ends the process.
+    with open(stdout_fd, "wb", closefd=False) as stdout:
+        stdout.write(dump.encode(sys.stdout.encoding, sys.stdout.errors))
 
 
 class ColorMode:

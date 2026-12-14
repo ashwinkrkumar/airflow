@@ -19,12 +19,15 @@ from __future__ import annotations
 
 import argparse
 import ast
+import io
 import json
 import os
 import shutil
+import signal
 import sys
+import threading
 from argparse import Namespace
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -1271,3 +1274,60 @@ def test_should_enable_hot_reload(dev_flag, env_var, expected):
 
     with mock.patch.dict(os.environ, env, clear=True):
         assert cli.should_enable_hot_reload(args) is expected
+
+
+class _StdoutInterruptedBySigquit(io.FileIO):
+    """
+    A raw stdout whose first write is interrupted by SIGQUIT.
+
+    When the signal interrupts ``write(2)``, as it does on a full pipe, Python runs the handler
+    before it returns from the write of the buffered stdout.
+    """
+
+    interrupted = False
+
+    def write(self, data):
+        if not self.interrupted:
+            self.interrupted = True
+            cli.sigquit_handler(signal.SIGQUIT, None)
+        return super().write(data)
+
+
+def test_sigquit_handler_dumps_stacks_while_stdout_is_being_written(tmp_path):
+    stdout_file = tmp_path / "stdout"
+    # line_buffering sends every print to the buffered writer at once, whatever its size.
+    with (
+        io.TextIOWrapper(
+            io.BufferedWriter(_StdoutInterruptedBySigquit(stdout_file, "w")), line_buffering=True
+        ) as stdout,
+        redirect_stdout(stdout),
+    ):
+        print("a line the component was writing")
+
+    written = stdout_file.read_text()
+    assert written.startswith(f"Dumping stack traces for all threads in PID {os.getpid()}\n")
+    assert f"\n# Thread: {threading.current_thread().name}({threading.get_ident()})\n" in written
+    assert ", in test_sigquit_handler_dumps_stacks_while_stdout_is_being_written\n" in written
+    assert written.endswith("\na line the component was writing\n")
+
+
+def test_sigquit_handler_leaves_nothing_of_the_dump_in_the_stdout_buffer(tmp_path):
+    stdout_file = tmp_path / "stdout"
+    with open(stdout_file, "w", buffering=1024 * 1024) as stdout, redirect_stdout(stdout):
+        cli.sigquit_handler(signal.SIGQUIT, None)
+        written_when_the_handler_returned = stdout_file.read_text()
+
+    assert written_when_the_handler_returned.startswith(
+        f"Dumping stack traces for all threads in PID {os.getpid()}\n"
+    )
+    assert written_when_the_handler_returned == stdout_file.read_text()
+
+
+@pytest.mark.parametrize("stdout", [io.StringIO(), None], ids=["no-file-descriptor", "no-stdout"])
+def test_sigquit_handler_prints_when_stdout_has_no_file_descriptor(stdout):
+    with redirect_stdout(stdout):
+        cli.sigquit_handler(signal.SIGQUIT, None)
+
+    assert stdout is None or stdout.getvalue().startswith(
+        f"Dumping stack traces for all threads in PID {os.getpid()}\n"
+    )
