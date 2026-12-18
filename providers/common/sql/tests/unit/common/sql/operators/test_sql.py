@@ -621,6 +621,37 @@ class TestTableCheckOperator:
         with pytest.raises(AirflowException):
             operator.execute(context=MagicMock())
 
+    def test_sql_check_null_result_accept_none_true(self, monkeypatch):
+        """A check that found no rows to evaluate returns NULL and passes when accept_none=True."""
+        checks = {
+            "row_count_check": {"check_statement": "COUNT(*) >= 0"},
+            "column_sum_check": {"check_statement": self.sum_check},
+        }
+        records = [("row_count_check", 1), ("column_sum_check", None)]
+        operator = self._construct_operator(monkeypatch, checks, records)
+        operator.accept_none = True
+        operator.execute(context={})
+        assert [(result.name, result.success, result.actual) for result in operator.check_results] == [
+            ("row_count_check", True, "1"),
+            ("column_sum_check", True, "None"),
+        ]
+
+    def test_sql_check_null_result_accept_none_false(self, monkeypatch):
+        """A check that found no rows to evaluate returns NULL and fails when accept_none=False."""
+        checks = {
+            "row_count_check": {"check_statement": "COUNT(*) >= 0"},
+            "column_sum_check": {"check_statement": self.sum_check},
+        }
+        records = [("row_count_check", 1), ("column_sum_check", None)]
+        operator = self._construct_operator(monkeypatch, checks, records)
+        operator.accept_none = False
+        with pytest.raises(AirflowException, match="Check: column_sum_check"):
+            operator.execute(context={})
+        assert [(result.name, result.success, result.actual) for result in operator.check_results] == [
+            ("row_count_check", True, "1"),
+            ("column_sum_check", False, "None"),
+        ]
+
     def test_pass_all_checks_check(self, monkeypatch):
         records = [("row_count_check", 1), ("column_sum_check", "y")]
         operator = self._construct_operator(monkeypatch, self.checks, records)

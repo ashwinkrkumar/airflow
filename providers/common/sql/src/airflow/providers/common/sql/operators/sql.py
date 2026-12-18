@@ -980,7 +980,9 @@ class SQLTableCheckOperator(BaseSQLOperator):
 
     :param conn_id: the connection ID used to connect to the database
     :param database: name of database which overwrite the defined one in connection
-    :param accept_none: If True, an empty table (row count=0) will not trigger a failure.
+    :param accept_none: If True, a check that finds no rows to evaluate, because the table or the
+        partition is empty, does not fail. A check on an aggregate, such as ``COUNT(*) = 1000``, is
+        still evaluated on an empty table.
 
     .. seealso::
         For more information on how to use this operator, take a look at the guide:
@@ -1025,7 +1027,11 @@ class SQLTableCheckOperator(BaseSQLOperator):
             for row in records:
                 check, result = row
                 self.checks[check]["result"] = str(result)
-                self.checks[check]["success"] = _parse_boolean(str(result))
+                if result is None:
+                    # The CASE never yields NULL, so a NULL MIN() means the check had no rows to evaluate.
+                    self.checks[check]["success"] = self.accept_none
+                else:
+                    self.checks[check]["success"] = _parse_boolean(str(result))
 
         # Save check results before raising exception, to be used by listeners
         self.check_results = self._build_check_results(records)
